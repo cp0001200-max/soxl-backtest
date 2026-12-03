@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
+import yfinance as yf
 import streamlit as st
 
 st.set_page_config(page_title="StockLab | 수익금 재투자 백테스트", page_icon="📈", layout="wide")
@@ -19,7 +20,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("📈 StockLab")
-st.caption("수익금 재투자형 분할매매 · VIX · 공포·탐욕지수 백테스트")
+st.caption("SOXL·TQQQ 수익금 재투자형 분할매매 · 가격 위치별 매수 · VIX")
 st.info("시뮬레이션 도구입니다. 실제 체결·수익을 보장하지 않으며 투자 권유가 아닙니다.")
 
 REQUIRED = ["date", "open", "high", "low", "close"]
@@ -69,6 +70,37 @@ def load_fg_online():
     out["fear_greed"] = pd.to_numeric(out.fear_greed, errors="coerce")
     return out.dropna().sort_values("date").drop_duplicates("date")
 
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_ticker_online(ticker: str):
+    hist = yf.download(ticker, start="2010-01-01", auto_adjust=True, progress=False)
+    if hist.empty:
+        raise ValueError(f"{ticker} 가격 데이터를 가져오지 못했습니다.")
+    if isinstance(hist.columns, pd.MultiIndex):
+        hist.columns = hist.columns.get_level_values(0)
+    hist = hist.reset_index()
+    hist.columns = [str(c).lower() for c in hist.columns]
+    hist = hist.rename(columns={"date":"date"})
+    return normalize_price(hist[["date","open","high","low","close"]])
+
+def parse_won(text):
+    cleaned = str(text).replace(",", "").replace("원", "").strip()
+    if not cleaned:
+        return 0
+    return int(float(cleaned))
+
+def won_input(label, default, key, min_value=0):
+    raw = st.text_input(label, value=f"{default:,}", key=key, help="천 단위 쉼표를 포함해 입력할 수 있습니다.")
+    try:
+        value = parse_won(raw)
+        if value < min_value:
+            st.error(f"{label}: {min_value:,}원 이상 입력해 주세요.")
+            return default
+        return value
+    except Exception:
+        st.error(f"{label}: 숫자만 입력해 주세요. 예: 10,000,000")
+        return default
+
 def normalize_indicator_upload(raw, kind):
     d = raw.copy()
     d.columns = [str(c).strip().lower() for c in d.columns]
@@ -101,12 +133,15 @@ def merge_indicators(prices, vix_df, fg_df):
     return d
 
 def simulate_reinvest(df, seed, initial, sell_up_pct, buy_down_pct, sell_qty_pct,
-                      fx, fee_pct, start_date, end_date):
+                      fx, fee_pct, start_date, end_date, lookback_years,
+                      low_multiplier, high_multiplier):
     data = df[(df.date >= pd.Timestamp(start_date)) & (df.date <= pd.Timestamp(end_date))].copy()
     if data.empty:
         raise ValueError("선택한 기간에 주가 데이터가 없습니다.")
     if initial > seed:
         raise ValueError("최초 매수금은 초기 시드보다 클 수 없습니다.")
+    data["rolling_high"] = data["high"].rolling(f"{lookback_years*365}D", on="date", min_periods=1).max().values
+    data["rolling_low"] = data["low"].rolling(f"{lookback_years*365}D", on="date", min_periods=1).min().values
     cash = float(seed - initial)
     shares = 0.0
     initial_price = float(data.iloc[0].open)
@@ -159,7 +194,16 @@ def simulate_reinvest(df, seed, initial, sell_up_pct, buy_down_pct, sell_qty_pct
             trigger = anchor_price * (1 - buy_down_pct/100)
             if low <= trigger and pending_rebuy_cash > 0:
                 # Use the entire net sale proceeds for the repurchase.
-                spend = min(pending_rebuy_cash, cash)
+                # 가격이 최근 고점에 가까우면 재매수 축소, 최근 저점에 가까우면 확대
+                rolling_high = float(row["rolling_high"])
+                rolling_low = float(row["rolling_low"])
+                if rolling_high > rolling_low:
+                    position = min(1.0, max(0.0, (trigger - rolling_low) / (rolling_high - rolling_low)))
+                else:
+                    position = 0.5
+                buy_multiplier = low_multiplier + (high_multiplier - low_multiplier) * position
+                desired_spend = pending_rebuy_cash * buy_multiplier
+                spend = min(desired_spend, cash)
                 net_spend = spend / (1 + fee_pct/100)
                 buy_qty = net_spend / (trigger * fx)
                 cash -= spend
@@ -173,7 +217,7 @@ def simulate_reinvest(df, seed, initial, sell_up_pct, buy_down_pct, sell_qty_pct
                     "qty":buy_qty,"shares_pct":np.nan,"cash_after":cash,
                     "shares_after":shares,"vix":vix,"fear_greed":fg,
                     "realized_pnl":np.nan,
-                    "note":f"직전 부분매도 기준 -{buy_down_pct:g}% · 직전 매도대금 전액 재투자"
+                    "note":f"직전 매도가 대비 -{buy_down_pct:g}% · {lookback_years}년 가격위치 {position*100:.1f}% · 매수배율 {buy_multiplier:.2f}배"
                 })
                 event_done = True
         stock_value = shares * close * fx
@@ -182,7 +226,9 @@ def simulate_reinvest(df, seed, initial, sell_up_pct, buy_down_pct, sell_qty_pct
             "date":date,"cash_krw":cash,"stock_value_krw":stock_value,
             "equity_krw":equity,"shares":shares,"close":close,
             "vix":vix,"fear_greed":fg,"state":"상승 시 부분매도 대기" if state=="SELL" else "하락 시 재매수 대기",
-            "pending_rebuy_krw":pending_rebuy_cash
+            "pending_rebuy_krw":pending_rebuy_cash,
+            "rolling_high":float(row["rolling_high"]),
+            "rolling_low":float(row["rolling_low"])
         })
         max_deployed = max(max_deployed, seed-cash)
     eq=pd.DataFrame(rows)
@@ -199,41 +245,48 @@ def max_drawdown(s):
 
 with st.sidebar:
     st.header("⚙️ 전략 설정")
-    uploaded = st.file_uploader("주가 CSV 업로드", type=["csv"])
-    default_path = "SOXL_day_adj_2010-03-11_2026-12-01.csv"
+    ticker_choice = st.selectbox("종목 선택", ["SOXL", "TQQQ"])
+    uploaded = st.file_uploader("주가 CSV 업로드 (선택)", type=["csv"])
     if uploaded:
-        raw=pd.read_csv(uploaded); source_name=uploaded.name
-    elif __import__("os").path.exists(default_path):
-        raw=pd.read_csv(default_path); source_name=default_path
+        raw = pd.read_csv(uploaded)
+        source_name = uploaded.name
     else:
-        raw=None; source_name="업로드 파일 없음"
+        try:
+            raw = load_ticker_online(ticker_choice)
+            source_name = f"{ticker_choice} Yahoo Finance 자동 조회"
+        except Exception as e:
+            if ticker_choice == "SOXL" and __import__("os").path.exists("SOXL_day_adj_2010-03-11_2026-12-01.csv"):
+                raw = pd.read_csv("SOXL_day_adj_2010-03-11_2026-12-01.csv")
+                source_name = "SOXL 기본 CSV (자동조회 실패 대체)"
+            else:
+                raw = None
+                source_name = f"{ticker_choice} 자동 조회 실패: {e}"
     st.caption(f"주가 데이터: {source_name}")
-    symbol=st.text_input("종목명","SOXL")
-    seed=st.number_input("초기 시드 (원)",min_value=1000000,value=100000000,step=1000000)
-    initial=st.number_input("최초 매수금 (원)",min_value=100000,value=10000000,step=100000)
+    symbol = ticker_choice
+    seed = won_input("초기 시드 (원)", 100_000_000, "seed_won", 1_000_000)
+    initial = won_input("최초 매수금 (원)", 10_000_000, "initial_won", 100_000)
     st.divider()
     st.subheader("매수·매도 규칙")
-    sell_up=st.number_input("상승 시 매도 조건 (%)",min_value=0.1,max_value=500.0,value=10.0,step=0.5)
-    sell_qty=st.number_input("보유 주식 매도 비율 (%)",min_value=0.1,max_value=100.0,value=10.0,step=0.5)
-    buy_down=st.number_input("매도 후 하락 시 재매수 조건 (%)",min_value=0.1,max_value=90.0,value=10.0,step=0.5)
-    st.caption("재매수 금액: 직전 부분매도 순대금 100% (A 방식 고정)")
-    st.caption("일봉 보수 가정: 하루 최대 1회 신호 체결, 최초 매수 당일 추가 매매 없음")
-    fx=st.number_input("환율 (원/USD)",min_value=1.0,value=1400.0,step=10.0)
-    fee=st.number_input("매매 수수료 (%)",min_value=0.0,max_value=5.0,value=0.0,step=0.01)
-    max_deploy=st.slider("최대 투입 한도 (% of seed)",10,100,100,5)
-    policy=st.selectbox("일봉 내 체결 순서 가정",[
-        "보수적: 하루 최대 1회 체결",
-        "낙관적: 같은 날 매도 후 재매수 허용"
-    ])
+    sell_up = st.number_input("상승 시 매도 조건 (%)", min_value=0.1, max_value=500.0, value=30.0, step=0.5)
+    sell_qty = st.number_input("보유 주식 매도 비율 (%)", min_value=0.1, max_value=100.0, value=30.0, step=0.5)
+    buy_down = st.number_input("매도 후 하락 시 재매수 조건 (%)", min_value=0.1, max_value=90.0, value=7.5, step=0.5)
+    st.caption("재매수 기준금액은 직전 매도대금이며, 가격 위치에 따라 실제 투입 배율을 조절합니다.")
+    st.subheader("장기 가격 위치별 매수 조절")
+    lookback_years = st.selectbox("고점·저점 계산 기간", [1, 3, 5], index=1)
+    low_multiplier = st.number_input("최근 최저점 근처 매수 배율", min_value=0.1, max_value=5.0, value=2.0, step=0.1)
+    high_multiplier = st.number_input("최근 최고점 근처 매수 배율", min_value=0.1, max_value=5.0, value=0.5, step=0.1)
+    st.caption("최근 최저점에 가까우면 매수 확대, 최근 최고점에 가까우면 매수 축소. 추가 매수는 현금 잔액을 초과하지 않습니다.")
+    fx = st.number_input("환율 (원/USD)", min_value=1.0, value=1400.0, step=10.0)
+    fee = st.number_input("매매 수수료 (%)", min_value=0.0, max_value=5.0, value=0.0, step=0.01)
     st.divider()
     st.subheader("시장 심리 데이터")
-    vix_upload=st.file_uploader("VIX CSV (선택)",type=["csv"],key="vix")
-    fg_upload=st.file_uploader("공포·탐욕지수 CSV (선택)",type=["csv"],key="fg")
+    vix_upload = st.file_uploader("VIX CSV (선택)", type=["csv"], key="vix")
+    fg_upload = st.file_uploader("공포·탐욕지수 CSV (선택)", type=["csv"], key="fg")
     st.caption("CSV를 올리지 않으면 공개 데이터 원본에서 자동으로 불러옵니다.")
     st.divider()
     st.subheader("기간")
-    start_default=pd.Timestamp("2020-01-02").date()
-    end_default=pd.Timestamp("2026-12-01").date()
+    start_default = pd.Timestamp("2020-01-02").date()
+    end_default = pd.Timestamp("2026-12-01").date()
 
 try:
     if raw is None:
@@ -261,7 +314,8 @@ try:
     combined=merge_indicators(price,vix_df,fg_df)
     if start>end:
         st.error("시작일은 종료일보다 앞서야 합니다."); st.stop()
-    result=simulate_reinvest(combined,seed,initial,sell_up,buy_down,sell_qty,fx,fee,start,end)
+    result=simulate_reinvest(combined,seed,initial,sell_up,buy_down,sell_qty,fx,fee,start,end,
+                             lookback_years,low_multiplier,high_multiplier)
 except Exception as e:
     st.error(f"데이터 또는 계산 오류: {e}"); st.stop()
 
@@ -325,6 +379,7 @@ with tabs[2]:
     st.metric("현재 보유 주식 수량",f"{result['shares']:,.6f}")
     st.metric("현재 전략 상태", "상승 시 부분매도 대기" if result["state"]=="SELL" else "하락 시 재매수 대기")
     st.metric("직전 매도대금 재투자 대기액",f"₩{result['pending']:,.0f}")
+    st.caption(f"최근 {lookback_years}년 가격 범위 기준: 저점 {low_multiplier:.1f}배 ↔ 고점 {high_multiplier:.1f}배")
     st.caption("A 방식: 부분매도 체결로 발생한 순매도대금 전액을 다음 하락 조건에서 재매수합니다.")
     st.dataframe(eq.tail(20)[["date","close","cash_krw","stock_value_krw","shares","pending_rebuy_krw","state"]],use_container_width=True,hide_index=True)
 with tabs[3]:
