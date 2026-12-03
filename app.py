@@ -1,4 +1,4 @@
-import io
+mport io
 import math
 from dataclasses import dataclass
 from typing import List, Dict, Any
@@ -225,7 +225,7 @@ tab1,tab2,tab3,tab4=st.tabs(["📊 자산 추이","🔁 매매 내역","📦 보
 with tab1:
     fig=go.Figure()
     fig.add_trace(go.Scatter(x=eq.date,y=eq.equity_krw,name="전략 총자산",mode="lines"))
-    fig.add_trace(go.Scatter(x=hold.equity.date,y=hold.equity.equity_krw,name="동일 시드 Buy & Hold",mode="lines",line=dict(dash="dash")))
+    fig.add_trace(go.Scatter(x=hold["equity"]["date"],y=hold["equity"]["equity_krw"],name="동일 시드 Buy & Hold",mode="lines",line=dict(dash="dash")) )
     fig.update_layout(height=430, yaxis_title="원화 가치 (KRW)", hovermode="x unified", legend=dict(orientation="h"))
     st.plotly_chart(fig,use_container_width=True)
     d1,d2=st.columns(2)
