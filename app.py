@@ -262,7 +262,7 @@ with tab3:
 with tab4:
     compare=pd.DataFrame([
         {"전략":"10% 하락 매수 / 개별 +10% 매도","최종 자산(원)":result["final"],"수익률(%)":ret*100,"MDD(%)":mdd*100},
-        {"동일 시드 Buy & Hold","최종 자산(원)":hold["final"],"수익률(%)":(hold["final"]/seed-1)*100,"MDD(%)":max_drawdown(hold["equity"]["equity_krw"])*100}
+        {"전략":"동일 시드 Buy & Hold","최종 자산(원)":hold["final"],"수익률(%)":(hold["final"]/seed-1)*100,"MDD(%)":max_drawdown(hold["equity"]["equity_krw"])*100}
     ])
     st.dataframe(compare,use_container_width=True,hide_index=True)
     st.caption("라오어 무한매수법·VR은 공식 규칙을 별도로 정확히 구현한 뒤 비교해야 하며, 이 버전에서는 임의로 동일시하지 않습니다.")
